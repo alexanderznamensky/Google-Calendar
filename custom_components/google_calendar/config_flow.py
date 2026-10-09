@@ -18,7 +18,7 @@ from homeassistant.helpers.selector import (
     SelectSelectorConfig,
 )
 
-from .api import list_task_lists
+from .api import is_auth_error, list_task_lists
 from .const import (
     DOMAIN,
     CONF_CREDENTIALS_FILE,
@@ -241,9 +241,6 @@ class GoogleCalendarConfigFlow(
                 self._client_data,
             )
 
-            self.hass.data.get(DOMAIN, {}).get("reauth_started", set()).discard(
-                entry.entry_id
-            )
             await self.hass.config_entries.async_reload(entry.entry_id)
             return self.async_abort(reason="reauth_successful")
 
@@ -282,10 +279,12 @@ class GoogleCalendarOptionsFlow(config_entries.OptionsFlowWithReload):
                 self.hass,
                 token_file,
             )
-        except FileNotFoundError:
-            errors["base"] = "token_not_found"
-        except Exception:
-            errors["base"] = "tasks_unavailable"
+        except Exception as err:
+            if is_auth_error(err):
+                self.config_entry.async_start_reauth(self.hass)
+                errors["base"] = "token_not_found"
+            else:
+                errors["base"] = "tasks_unavailable"
 
         if not task_lists:
             return self.async_show_form(

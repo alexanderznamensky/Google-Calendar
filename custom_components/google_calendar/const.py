@@ -12,6 +12,8 @@ DEFAULT_CREDENTIALS_FILE = "credentials.json"
 DEFAULT_TOKEN_FILE = "token.json"
 DEFAULT_CALENDAR_ID = "primary"
 
+GOOGLE_API_NUM_RETRIES = 3
+
 CALLBACK_PATH = "/api/google_calendar/oauth2callback"
 
 SCOPE_CALENDAR = "https://www.googleapis.com/auth/calendar"

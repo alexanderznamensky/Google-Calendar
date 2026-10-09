@@ -1,24 +1,25 @@
 from __future__ import annotations
 
 import logging
-import os
 from datetime import datetime, time
 from typing import Any
 
 import voluptuous as vol
-from google.oauth2.credentials import Credentials
+from googleapiclient.errors import HttpError
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.util import dt as dt_util
 
-from .api import get_calendar_service
+from .api import get_calendar_service, is_auth_error, load_credentials
 from .const import (
     CONF_CALENDAR_ID,
     CONF_TOKEN_FILE,
     DOMAIN,
+    GOOGLE_API_NUM_RETRIES,
     SCOPES,
 )
 
@@ -67,7 +68,13 @@ def _delete_events_sync(
     summary_contains: str,
     dry_run: bool,
 ) -> dict[str, Any]:
-    service = get_calendar_service(hass, token_file)
+    try:
+        service = get_calendar_service(hass, token_file)
+    except Exception as err:
+        raise RuntimeError(
+            "Этап создания клиента Google Calendar завершился ошибкой: "
+            f"{type(err).__name__}: {err}"
+        ) from err
 
     time_min = _parse_local_datetime(start_date, is_end=False)
     time_max = _parse_local_datetime(end_date, is_end=True)
@@ -80,44 +87,82 @@ def _delete_events_sync(
     deleted = []
     page_token = None
 
-    while True:
-        events_result = (
-            service.events()
-            .list(
-                calendarId=calendar_id,
-                timeMin=time_min,
-                timeMax=time_max,
-                singleEvents=True,
-                orderBy="startTime",
-                maxResults=2500,
-                pageToken=page_token,
-            )
-            .execute()
-        )
-
-        events = events_result.get("items", [])
-        for event in events:
-            summary = event.get("summary", "")
-            event_id = event.get("id")
-            start = event.get("start", {})
-
-            if not event_id:
-                continue
-
-            if any(term in summary for term in search_terms):
-                item = {"id": event_id, "summary": summary, "start": start}
-                matched.append(item)
-
-                if not dry_run:
-                    service.events().delete(
+    try:
+        while True:
+            try:
+                events_result = (
+                    service.events()
+                    .list(
                         calendarId=calendar_id,
-                        eventId=event_id,
-                    ).execute()
+                        timeMin=time_min,
+                        timeMax=time_max,
+                        singleEvents=True,
+                        orderBy="startTime",
+                        maxResults=2500,
+                        pageToken=page_token,
+                        fields="nextPageToken,items(id,summary,start)",
+                    )
+                    .execute(num_retries=GOOGLE_API_NUM_RETRIES)
+                )
+            except Exception as err:
+                raise RuntimeError(
+                    "Этап получения списка событий Google Calendar завершился "
+                    f"ошибкой: {type(err).__name__}: {err}"
+                ) from err
+
+            events = events_result.get("items", [])
+            for event in events:
+                summary = event.get("summary", "")
+                event_id = event.get("id")
+                start = event.get("start", {})
+
+                if not event_id:
+                    continue
+
+                if any(term in summary for term in search_terms):
+                    item = {"id": event_id, "summary": summary, "start": start}
+                    matched.append(item)
+
+                    if dry_run:
+                        continue
+
+                    try:
+                        (
+                            service.events()
+                            .delete(
+                                calendarId=calendar_id,
+                                eventId=event_id,
+                            )
+                            .execute(num_retries=GOOGLE_API_NUM_RETRIES)
+                        )
+                    except HttpError as err:
+                        status = getattr(err.resp, "status", None)
+                        # DELETE идемпотентен для этой задачи. Если предыдущая
+                        # попытка успела удалить событие, но ответ потерялся,
+                        # повтор может вернуть 404/410 — считаем удаление
+                        # успешно завершенным.
+                        if status not in (404, 410):
+                            raise RuntimeError(
+                                "Этап удаления события Google Calendar "
+                                f"'{summary}' ({event_id}) завершился ошибкой: "
+                                f"HttpError {status}: {err}"
+                            ) from err
+                    except Exception as err:
+                        raise RuntimeError(
+                            "Этап удаления события Google Calendar "
+                            f"'{summary}' ({event_id}) завершился ошибкой: "
+                            f"{type(err).__name__}: {err}"
+                        ) from err
+
                     deleted.append(item)
 
-        page_token = events_result.get("nextPageToken")
-        if not page_token:
-            break
+            page_token = events_result.get("nextPageToken")
+            if not page_token:
+                break
+    finally:
+        close = getattr(service, "close", None)
+        if callable(close):
+            close()
 
     return {
         "calendar_id": calendar_id,
@@ -132,48 +177,24 @@ def _delete_events_sync(
     }
 
 
-
 def _token_requires_reauth_sync(
     hass: HomeAssistant,
     token_file: str,
 ) -> bool:
-    """Return True when the stored Google token is missing, invalid, or lacks required scopes."""
-    token_path = hass.config.path(token_file)
-
-    if not os.path.exists(token_path):
-        return True
-
+    """Request reauth only for permanent credential failures, not outages."""
     try:
-        creds = Credentials.from_authorized_user_file(token_path)
-    except (OSError, ValueError, TypeError):
-        return True
-
-    if not creds.has_scopes(SCOPES):
-        return True
-
-    if creds.valid:
-        return False
-
-    if creds.expired and creds.refresh_token:
-        try:
-            from google.auth.transport.requests import Request
-
-            creds.refresh(Request())
-            with open(token_path, "w", encoding="utf-8") as token:
-                token.write(creds.to_json())
-            return False
-        except Exception:  # noqa: BLE001 - refresh failure must trigger HA reauth
-            _LOGGER.exception("Не удалось обновить Google OAuth token")
+        load_credentials(hass, token_file, SCOPES)
+    except Exception as err:
+        if is_auth_error(err):
             return True
-
-    return True
+        _LOGGER.warning("Временная ошибка проверки Google OAuth token: %s", err)
+    return False
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Google Calendar custom integration from a config entry."""
     hass.data.setdefault(DOMAIN, {})
     hass.data[DOMAIN].setdefault("entries", {})
-    hass.data[DOMAIN].setdefault("reauth_started", set())
     hass.data[DOMAIN]["entries"][entry.entry_id] = entry
 
     token_file = entry.data[CONF_TOKEN_FILE]
@@ -182,9 +203,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hass,
         token_file,
     )
-    if needs_reauth and entry.entry_id not in hass.data[DOMAIN]["reauth_started"]:
-        hass.data[DOMAIN]["reauth_started"].add(entry.entry_id)
-        entry.async_start_reauth_if_available(hass)
+    if needs_reauth:
+        entry.async_start_reauth(hass)
 
     async def handle_delete_events(call: ServiceCall) -> dict[str, Any] | None:
         calendar_id = call.data.get(
@@ -219,18 +239,35 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             return None
 
         except Exception as err:
+            error_message = str(err)
+            if is_auth_error(err):
+                entry.async_start_reauth(hass)
+                error_message += (
+                    "\nТребуется повторная авторизация пользовательской "
+                    "интеграции Google Calendar: Настройки → Устройства "
+                    "и службы → Google Calendar."
+                )
             _LOGGER.exception("Ошибка удаления событий Google Calendar")
             await hass.services.async_call(
                 "persistent_notification",
                 "create",
                 {
                     "title": "Ошибка Google Calendar Cleanup",
-                    "message": str(err),
+                    "message": (
+                        f"Календарь: {calendar_id}\n"
+                        f"Фильтр: {summary_contains}\n"
+                        f"Период: {start_date} — {end_date}\n"
+                        f"Ошибка: {error_message}"
+                    ),
                     "notification_id": "gcal_cleanup_delete_error",
                 },
                 blocking=False,
             )
-            return None
+            # Не позволяем автоматизации перейти к созданию нового события,
+            # если предварительная очистка окончательно не удалась.
+            raise HomeAssistantError(
+                f"Google Calendar Cleanup failed: {error_message}"
+            ) from err
 
     if not hass.services.has_service(DOMAIN, SERVICE_DELETE_EVENTS):
         hass.services.async_register(
@@ -252,7 +289,6 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         return False
 
     hass.data[DOMAIN]["entries"].pop(entry.entry_id, None)
-    hass.data[DOMAIN].get("reauth_started", set()).discard(entry.entry_id)
 
     if not hass.data[DOMAIN]["entries"]:
         hass.services.async_remove(DOMAIN, SERVICE_DELETE_EVENTS)

@@ -1,23 +1,32 @@
 from __future__ import annotations
 
+import logging
 import os
+import random
+import time
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Sequence
 
+from google.auth.exceptions import RefreshError, TransportError
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
 
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.util import dt as dt_util
 
 from .const import (
     CALENDAR_SCOPES,
     CONTACTS_BIRTHDAYS_CALENDAR_ID,
     DOMAIN,
+    GOOGLE_API_NUM_RETRIES,
     HOLIDAYS_CALENDAR_ID,
     TASKS_SCOPES,
 )
+
+_LOGGER = logging.getLogger(__name__)
 
 _MONTHS_RU = [
     "января",
@@ -44,6 +53,41 @@ _SKIP_EVENT_KEYWORDS = (
 _TERMINAL_PUNCTUATION = (".", ",", "?", "!")
 
 
+def is_auth_error(error: BaseException | None) -> bool:
+    """Recognize permanent authentication failures, including wrapped errors."""
+    seen: set[int] = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        if isinstance(error, ConfigEntryAuthFailed):
+            return True
+        if isinstance(error, RefreshError):
+            return not error.retryable
+        if isinstance(error, HttpError) and getattr(error.resp, "status", None) == 401:
+            return True
+        error = error.__cause__ or error.__context__
+    return False
+
+
+def refresh_credentials_with_retry(creds: Credentials) -> None:
+    """Refresh Google credentials, retrying transient transport failures."""
+    for attempt in range(GOOGLE_API_NUM_RETRIES + 1):
+        try:
+            creds.refresh(Request())
+            return
+        except TransportError:
+            if attempt >= GOOGLE_API_NUM_RETRIES:
+                raise
+
+            delay = (2**attempt) + random.random()
+            _LOGGER.warning(
+                "Google OAuth refresh timed out; retry %s/%s in %.1f seconds",
+                attempt + 1,
+                GOOGLE_API_NUM_RETRIES,
+                delay,
+            )
+            time.sleep(delay)
+
+
 def load_credentials(
     hass: HomeAssistant,
     token_file: str,
@@ -53,29 +97,35 @@ def load_credentials(
     token_path = hass.config.path(token_file)
 
     if not os.path.exists(token_path):
-        raise FileNotFoundError(
+        raise ConfigEntryAuthFailed(
             f"Не найден token.json: {token_path}. "
             "Требуется авторизация Google. Откройте интеграцию Google Calendar в Home Assistant и выполните повторную авторизацию."
         )
 
     # Do not inject new scopes into an old token while loading it. The token
     # itself contains the scopes that were actually granted by Google.
-    creds = Credentials.from_authorized_user_file(token_path)
+    try:
+        creds = Credentials.from_authorized_user_file(token_path)
+    except (ValueError, TypeError) as err:
+        raise ConfigEntryAuthFailed(
+            "Файл Google token имеет неверный формат. "
+            "Требуется повторная авторизация интеграции Google Calendar."
+        ) from err
 
     if not creds.has_scopes(required_scopes):
         missing = ", ".join(required_scopes)
-        raise RuntimeError(
+        raise ConfigEntryAuthFailed(
             "Google token не содержит необходимые права доступа: "
             f"{missing}. Требуется повторная авторизация интеграции Google Calendar."
         )
 
     if not creds.valid:
         if creds.expired and creds.refresh_token:
-            creds.refresh(Request())
+            refresh_credentials_with_retry(creds)
             with open(token_path, "w", encoding="utf-8") as token:
                 token.write(creds.to_json())
         else:
-            raise RuntimeError(
+            raise ConfigEntryAuthFailed(
                 "Google token недействителен и не может быть обновлён. "
                 "Требуется повторная авторизация интеграции Google Calendar."
             )

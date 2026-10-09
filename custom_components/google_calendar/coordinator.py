@@ -7,7 +7,10 @@ from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+
+from .api import is_auth_error
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -36,4 +39,8 @@ class GoogleDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         try:
             return await self.hass.async_add_executor_job(self._sync_update_method)
         except Exception as err:
+            if is_auth_error(err):
+                raise ConfigEntryAuthFailed(
+                    "Требуется повторная авторизация Google Calendar."
+                ) from err
             raise UpdateFailed(str(err)) from err
