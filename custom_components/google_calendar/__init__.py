@@ -35,6 +35,7 @@ DELETE_EVENTS_SCHEMA = vol.Schema(
         vol.Required("summary_contains"): cv.string,
         vol.Optional("calendar_id"): cv.string,
         vol.Optional("dry_run", default=False): cv.boolean,
+        vol.Optional("delete_recurring_series", default=False): cv.boolean,
     }
 )
 
@@ -67,6 +68,7 @@ def _delete_events_sync(
     end_date: str,
     summary_contains: str,
     dry_run: bool,
+    delete_recurring_series: bool = False,
 ) -> dict[str, Any]:
     try:
         service = get_calendar_service(hass, token_file)
@@ -85,6 +87,7 @@ def _delete_events_sync(
 
     matched = []
     deleted = []
+    seen_event_ids: set[str] = set()
     page_token = None
 
     try:
@@ -100,7 +103,7 @@ def _delete_events_sync(
                         orderBy="startTime",
                         maxResults=2500,
                         pageToken=page_token,
-                        fields="nextPageToken,items(id,summary,start)",
+                        fields="nextPageToken,items(id,summary,start,recurringEventId)",
                     )
                     .execute(num_retries=GOOGLE_API_NUM_RETRIES)
                 )
@@ -120,45 +123,45 @@ def _delete_events_sync(
                     continue
 
                 if any(term in summary for term in search_terms):
-                    item = {"id": event_id, "summary": summary, "start": start}
-                    matched.append(item)
-
-                    if dry_run:
+                    if delete_recurring_series:
+                        event_id = event.get("recurringEventId") or event_id
+                    if event_id in seen_event_ids:
                         continue
-
-                    try:
-                        (
-                            service.events()
-                            .delete(
-                                calendarId=calendar_id,
-                                eventId=event_id,
-                            )
-                            .execute(num_retries=GOOGLE_API_NUM_RETRIES)
-                        )
-                    except HttpError as err:
-                        status = getattr(err.resp, "status", None)
-                        # DELETE идемпотентен для этой задачи. Если предыдущая
-                        # попытка успела удалить событие, но ответ потерялся,
-                        # повтор может вернуть 404/410 — считаем удаление
-                        # успешно завершенным.
-                        if status not in (404, 410):
-                            raise RuntimeError(
-                                "Этап удаления события Google Calendar "
-                                f"'{summary}' ({event_id}) завершился ошибкой: "
-                                f"HttpError {status}: {err}"
-                            ) from err
-                    except Exception as err:
-                        raise RuntimeError(
-                            "Этап удаления события Google Calendar "
-                            f"'{summary}' ({event_id}) завершился ошибкой: "
-                            f"{type(err).__name__}: {err}"
-                        ) from err
-
-                    deleted.append(item)
+                    seen_event_ids.add(event_id)
+                    matched.append({"id": event_id, "summary": summary, "start": start})
 
             page_token = events_result.get("nextPageToken")
             if not page_token:
                 break
+
+        # Сначала дочитываем все страницы: удаление серии отменяет сразу все
+        # её повторения и не должно менять результаты ещё не завершённого поиска.
+        if not dry_run:
+            for item in matched:
+                event_id = item["id"]
+                summary = item["summary"]
+                try:
+                    (
+                        service.events()
+                        .delete(calendarId=calendar_id, eventId=event_id)
+                        .execute(num_retries=GOOGLE_API_NUM_RETRIES)
+                    )
+                except HttpError as err:
+                    status = getattr(err.resp, "status", None)
+                    # Повтор удаления после потерянного ответа идемпотентен.
+                    if status not in (404, 410):
+                        raise RuntimeError(
+                            "Этап удаления события Google Calendar "
+                            f"'{summary}' ({event_id}) завершился ошибкой: "
+                            f"HttpError {status}: {err}"
+                        ) from err
+                except Exception as err:
+                    raise RuntimeError(
+                        "Этап удаления события Google Calendar "
+                        f"'{summary}' ({event_id}) завершился ошибкой: "
+                        f"{type(err).__name__}: {err}"
+                    ) from err
+                deleted.append(item)
     finally:
         close = getattr(service, "close", None)
         if callable(close):
@@ -170,6 +173,7 @@ def _delete_events_sync(
         "end_date": end_date,
         "summary_contains": search_terms,
         "dry_run": dry_run,
+        "delete_recurring_series": delete_recurring_series,
         "matched_count": len(matched),
         "deleted_count": len(deleted),
         "matched": matched,
@@ -215,6 +219,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         end_date = call.data["end_date"]
         summary_contains = call.data["summary_contains"]
         dry_run = call.data["dry_run"]
+        delete_recurring_series = call.data["delete_recurring_series"]
 
         try:
             result = await hass.async_add_executor_job(
@@ -226,6 +231,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 end_date,
                 summary_contains,
                 dry_run,
+                delete_recurring_series,
             )
 
             _LOGGER.info("Google Calendar cleanup result: %s", result)

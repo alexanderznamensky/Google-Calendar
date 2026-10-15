@@ -43,3 +43,11 @@ delete_events:
       example: true
       selector:
         boolean:
+
+    delete_recurring_series:
+      name: Удалять повторяющиеся серии целиком
+      description: Если найдено повторение, удаляет всю его серию, включая события вне выбранного периода. По умолчанию удаляются только найденные повторения.
+      required: false
+      default: false
+      selector:
+        boolean:
