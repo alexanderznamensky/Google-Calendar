@@ -183,9 +183,9 @@ def _event_datetime(value: str) -> datetime:
     return dt_util.as_local(parsed)
 
 
-def _format_today_event(event: dict[str, Any], today: date) -> str | None:
+def _format_today_event(event: dict[str, Any], today: date, *, skip_special: bool = True) -> str | None:
     summary = (event.get("summary") or "Без заголовка").rstrip()
-    if any(keyword in summary for keyword in _SKIP_EVENT_KEYWORDS):
+    if skip_special and any(keyword in summary for keyword in _SKIP_EVENT_KEYWORDS):
         return None
 
     start_data = event.get("start", {})
@@ -272,6 +272,87 @@ def fetch_events(
     count_state: str | int = "одно" if count == 1 else count
     body = "\n".join(f"{idx}. {line}" for idx, line in enumerate(lines, start=1))
 
+    return {
+        "state": f"На сегодня запланировано {count_state} {word}.",
+        "text": f"\nНа сегодня запланировано {count_state} {word}:\n{body}\n\n",
+    }
+
+
+def list_calendars(hass: HomeAssistant, token_file: str) -> list[dict[str, str]]:
+    """Discover calendars using the existing OAuth token."""
+    service = get_calendar_service(hass, token_file)
+    calendars = []
+    page_token = None
+    try:
+        while True:
+            result = service.calendarList().list(
+                maxResults=250, pageToken=page_token, showHidden=True,
+            ).execute(num_retries=GOOGLE_API_NUM_RETRIES)
+            for item in result.get("items", []):
+                if item.get("id") and item.get("accessRole") in ("reader", "writer", "owner"):
+                    calendars.append({
+                        "id": item["id"],
+                        "title": item.get("summaryOverride") or item.get("summary") or item["id"],
+                        "primary": bool(item.get("primary")),
+                    })
+            page_token = result.get("nextPageToken")
+            if not page_token:
+                return calendars
+    finally:
+        service.close()
+
+
+def fetch_merged_events(hass: HomeAssistant, token_file: str,
+                        calendar_ids: Sequence[str]) -> dict[str, Any]:
+    """Merge remaining events today, preserving the legacy state/text format."""
+    now = dt_util.now()
+    end = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+    events = []
+    seen = set()
+    if calendar_ids:
+        service = get_calendar_service(hass, token_file)
+        try:
+            for calendar_id in dict.fromkeys(calendar_ids):
+                page_token = None
+                while True:
+                    result = service.events().list(
+                        calendarId=calendar_id, timeMin=_to_rfc3339_utc(now),
+                        timeMax=_to_rfc3339_utc(end), singleEvents=True,
+                        orderBy="startTime", maxResults=2500, pageToken=page_token,
+                    ).execute(num_retries=GOOGLE_API_NUM_RETRIES)
+                    for event in result.get("items", []):
+                        if event.get("status") == "cancelled":
+                            continue
+                        start = event.get("start", {})
+                        raw = start.get("dateTime") or start.get("date") or ""
+                        if not raw:
+                            continue
+                        if start.get("dateTime"):
+                            when = _event_datetime(raw)
+                            occurrence = when.astimezone(timezone.utc).isoformat()
+                        else:
+                            when = datetime.combine(date.fromisoformat(raw), datetime.min.time(), tzinfo=dt_util.DEFAULT_TIME_ZONE)
+                            occurrence = raw
+                        uid = event.get("iCalUID")
+                        key = (uid, occurrence) if uid else (calendar_id, event.get("id"), occurrence)
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        line = _format_today_event(event, now.date())
+                        if line is not None:
+                            events.append((when, _append_period_if_needed(line)))
+                    page_token = result.get("nextPageToken")
+                    if not page_token:
+                        break
+        finally:
+            service.close()
+    lines = [line for _, line in sorted(events, key=lambda item: (item[0], item[1]))]
+    count = len(lines)
+    if not count:
+        return {"state": "Сегодня нет мероприятий.", "text": "Сегодня нет мероприятий."}
+    word = _plural_ru(count, "мероприятие", "мероприятия", "мероприятий")
+    count_state = "одно" if count == 1 else count
+    body = "\n".join(f"{idx}. {line}" for idx, line in enumerate(lines, start=1))
     return {
         "state": f"На сегодня запланировано {count_state} {word}.",
         "text": f"\nНа сегодня запланировано {count_state} {word}:\n{body}\n\n",

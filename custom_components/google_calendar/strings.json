@@ -30,16 +30,22 @@
     "step": {
       "init": {
         "title": "Настройки Google Calendar",
-        "description": "Выберите список Google Tasks, который будет использовать sensor.google_tasks.",
+        "description": "Основной календарь всегда включён в sensor.google_calendar_events. Выберите дополнительные календари для мероприятий и список Google Tasks. Праздники и события контактов остаются отдельными сенсорами.",
         "data": {
-          "task_list_id": "Список Google Tasks"
+          "task_list_id": "Список Google Tasks",
+          "extra_calendar_ids": "Дополнительные календари (Мероприятия)"
         }
       }
     },
     "error": {
       "token_not_found": "Google не авторизован. Выполните повторную авторизацию интеграции Google Calendar.",
       "tasks_unavailable": "Не удалось получить списки Google Tasks. Проверьте Google Tasks API и выполните повторную авторизацию интеграции.",
-      "no_task_lists": "Google Tasks не вернул ни одного списка задач."
+      "no_task_lists": "Google Tasks не вернул ни одного списка задач.",
+      "no_calendars": "Google не вернул доступных календарей.",
+      "calendars_unavailable": "Не удалось получить список календарей Google."
+    },
+    "abort": {
+      "token_not_found": "Требуется повторная авторизация Google."
     }
   }
 }

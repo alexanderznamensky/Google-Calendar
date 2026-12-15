@@ -13,11 +13,16 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from .api import (
     fetch_contacts_birthdays,
     fetch_events,
+    fetch_merged_events,
     fetch_holidays,
     fetch_tasks,
 )
 from .const import (
     CONF_CALENDAR_ID,
+    CONF_CALENDAR_IDS,
+    CONF_EXTRA_CALENDAR_IDS,
+    HOLIDAYS_CALENDAR_ID,
+    CONTACTS_BIRTHDAYS_CALENDAR_ID,
     CONF_TOKEN_FILE,
     CONF_TASK_LIST_ID,
     DEFAULT_CALENDAR_ID,
@@ -81,8 +86,15 @@ async def async_setup_entry(
     calendar_id = entry.data.get(CONF_CALENDAR_ID, DEFAULT_CALENDAR_ID)
     task_list_id = entry.options.get(CONF_TASK_LIST_ID)
 
+    extra_ids = entry.options.get(CONF_EXTRA_CALENDAR_IDS, entry.options.get(CONF_CALENDAR_IDS, []))
+    excluded = {calendar_id, "primary", HOLIDAYS_CALENDAR_ID, CONTACTS_BIRTHDAYS_CALENDAR_ID}
+    extra_ids = list(dict.fromkeys(value for value in extra_ids if value not in excluded))
+    calendar_ids = [calendar_id, *extra_ids]
+
     fetchers: dict[str, Callable[[], dict[str, Any]]] = {
-        "events": partial(fetch_events, hass, token_file, calendar_id),
+        "events": (partial(fetch_events, hass, token_file, calendar_id)
+                   if not extra_ids else
+                   partial(fetch_merged_events, hass, token_file, calendar_ids)),
         "holidays": partial(fetch_holidays, hass, token_file),
         "contacts": partial(fetch_contacts_birthdays, hass, token_file),
         "tasks": partial(fetch_tasks, hass, token_file, task_list_id),

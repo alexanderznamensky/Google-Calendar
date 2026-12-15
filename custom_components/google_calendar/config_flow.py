@@ -18,12 +18,16 @@ from homeassistant.helpers.selector import (
     SelectSelectorConfig,
 )
 
-from .api import is_auth_error, list_task_lists
+from .api import is_auth_error, list_task_lists, list_calendars
 from .const import (
     DOMAIN,
     CONF_CREDENTIALS_FILE,
     CONF_TOKEN_FILE,
     CONF_CALENDAR_ID,
+    CONF_CALENDAR_IDS,
+    CONF_EXTRA_CALENDAR_IDS,
+    HOLIDAYS_CALENDAR_ID,
+    CONTACTS_BIRTHDAYS_CALENDAR_ID,
     CONF_TASK_LIST_ID,
     DEFAULT_CREDENTIALS_FILE,
     DEFAULT_TOKEN_FILE,
@@ -261,62 +265,52 @@ class GoogleCalendarConfigFlow(
 
 
 class GoogleCalendarOptionsFlow(config_entries.OptionsFlowWithReload):
-    """Options flow for selecting the Google Tasks list."""
+    """Select calendars for the combined sensor and the Google Tasks list."""
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None):
-        """Manage integration options."""
         if user_input is not None:
-            return self.async_create_entry(data=user_input)
+            return self.async_create_entry(data={**self.config_entry.options, **user_input})
 
         token_file = self.config_entry.data[CONF_TOKEN_FILE]
-        current_task_list_id = self.config_entry.options.get(CONF_TASK_LIST_ID)
-        errors: dict[str, str] = {}
-        task_lists: list[dict[str, str]] = []
-
+        current = self.config_entry.options
+        fields = {}
+        errors = {}
         try:
-            task_lists = await self.hass.async_add_executor_job(
-                list_task_lists,
-                self.hass,
-                token_file,
-            )
+            calendars = await self.hass.async_add_executor_job(list_calendars, self.hass, token_file)
+            if not calendars:
+                errors["base"] = "no_calendars"
+            else:
+                primary = next((item["id"] for item in calendars if item["primary"]), "primary")
+                configured = self.config_entry.data.get(CONF_CALENDAR_ID, DEFAULT_CALENDAR_ID)
+                excluded = {configured, "primary", primary, HOLIDAYS_CALENDAR_ID, CONTACTS_BIRTHDAYS_CALENDAR_ID}
+                selected = current.get(CONF_EXTRA_CALENDAR_IDS, current.get(CONF_CALENDAR_IDS, []))
+                selected = list(dict.fromkeys(value for value in selected if value not in excluded))
+                options = [SelectOptionDict(value=item["id"], label=item["title"]) for item in calendars if item["id"] not in excluded]
+                available = {item["id"] for item in calendars}
+                options.extend(SelectOptionDict(value=value, label=f"Недоступный календарь ({value})")
+                               for value in selected if value not in available)
+                fields[vol.Optional(CONF_EXTRA_CALENDAR_IDS, default=selected)] = SelectSelector(
+                    SelectSelectorConfig(options=options, multiple=True))
         except Exception as err:
+            _LOGGER.warning("Cannot list Google calendars: %s", err)
             if is_auth_error(err):
                 self.config_entry.async_start_reauth(self.hass)
-                errors["base"] = "token_not_found"
+                return self.async_abort(reason="token_not_found")
+            errors["base"] = "calendars_unavailable"
+
+        try:
+            task_lists = await self.hass.async_add_executor_job(list_task_lists, self.hass, token_file)
+            if task_lists:
+                options = [SelectOptionDict(value=item["id"], label=item["title"]) for item in task_lists]
+                task_id = current.get(CONF_TASK_LIST_ID)
+                if task_id and task_id not in {item["id"] for item in task_lists}:
+                    options.append(SelectOptionDict(value=task_id, label=f"Недоступный список ({task_id})"))
+                fields[vol.Required(CONF_TASK_LIST_ID, description={"suggested_value": task_id or task_lists[0]["id"]})] = SelectSelector(
+                    SelectSelectorConfig(options=options, multiple=False))
             else:
-                errors["base"] = "tasks_unavailable"
+                errors.setdefault("base", "no_task_lists")
+        except Exception as err:
+            _LOGGER.warning("Cannot list Google Tasks: %s", err)
+            errors.setdefault("base", "tasks_unavailable")
 
-        if not task_lists:
-            return self.async_show_form(
-                step_id="init",
-                data_schema=vol.Schema({}),
-                errors=errors or {"base": "no_task_lists"},
-            )
-
-        options: list[SelectOptionDict] = [
-            SelectOptionDict(value=item["id"], label=item["title"])
-            for item in task_lists
-        ]
-        available_ids = {item["id"] for item in task_lists}
-
-        if current_task_list_id and current_task_list_id not in available_ids:
-            options.append(
-                SelectOptionDict(
-                    value=current_task_list_id,
-                    label=f"Недоступный список ({current_task_list_id})",
-                )
-            )
-
-        suggested = current_task_list_id or task_lists[0]["id"]
-        schema = vol.Schema(
-            {
-                vol.Required(
-                    CONF_TASK_LIST_ID,
-                    description={"suggested_value": suggested},
-                ): SelectSelector(
-                    SelectSelectorConfig(options=options, multiple=False)
-                )
-            }
-        )
-
-        return self.async_show_form(step_id="init", data_schema=schema, errors=errors)
+        return self.async_show_form(step_id="init", data_schema=vol.Schema(fields), errors=errors)
